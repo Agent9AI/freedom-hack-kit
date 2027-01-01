@@ -206,7 +206,8 @@ Rule of thumb: if the captain's users already have Lightning wallets, or can ins
 
 - Gift-wrap timestamps are randomized up to two days back. `subscribeDms(pool, me, cb, { since })` widens the relay filter for you.
 - Do not edit a signed event and republish it. Build a new one. nostr-tools caches signature checks on the object.
-- NWC responses are never stored by relays, so the client subscribes before sending each request. If a wallet answers slowly, raise `timeoutMs` (default 30 s).
+- NWC responses are ephemeral. The client subscribes on each relay before sending. An injected pool must call `oneose` or `onclose` for each subscription. The client publishes only to ready relays. If a pool reconnects without notifying subscribers of a disconnect, it must expose `listConnectionStatus()` with normalized relay URLs as keys. If a pool never signals, the request times out without sending. For slow connections, raise `timeoutMs` (default 30 s).
+- A successful payment response must include a 64-digit hexadecimal preimage. Calling `close()` cancels outstanding requests with `CLOSED`. A payment already sent can still settle after a timeout, a closed client or a malformed receipt. Check the wallet before retrying.
 
 ## STATUS
 

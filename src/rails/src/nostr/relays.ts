@@ -18,6 +18,8 @@ export const DEFAULT_RELAYS: readonly string[] = Object.freeze([
 
 /** The slice of nostr-tools' SimplePool that RelayPool uses. Tests pass a fake. */
 export interface PoolLike {
+  /** Keyed by nostr-tools' normalized URL. Needed for pools that reconnect without reporting subscription closure. */
+  listConnectionStatus?(): ReadonlyMap<string, boolean>;
   ensureRelay(url: string, params?: { connectionTimeout?: number }): Promise<unknown>;
   publish(relays: string[], event: Event, params?: { maxWait?: number }): Promise<string>[];
   subscribeMany(relays: string[], filter: Filter, params: SubscribeManyParams): SubCloser;
