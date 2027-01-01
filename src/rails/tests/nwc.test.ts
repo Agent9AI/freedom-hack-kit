@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure';
+import { describe, expect, it, vi } from 'vitest';
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure';
+import { AbstractSimplePool } from 'nostr-tools/abstract-pool';
 import * as nip04 from 'nostr-tools/nip04';
 import * as nip44 from 'nostr-tools/nip44';
 import { bytesToHex } from 'nostr-tools/utils';
 import { NwcClient, NwcError, RailsValidationError, parseNwcUri } from '../src/index.js';
 import { FakePool } from './helpers/fake-pool.js';
+import { fakeWebSocket } from './helpers/fake-websocket.js';
 
 const INVOICE_1000_SATS = `lnbc10u1p${'q'.repeat(60)}`;
 const INVOICE_ANY_AMOUNT = `lnbc1p${'q'.repeat(60)}`;
@@ -55,7 +57,13 @@ describe('parseNwcUri', () => {
   });
 });
 
-type WalletBehavior = { encryption: string | null; failPayments?: boolean; silent?: boolean };
+type WalletBehavior = {
+  encryption: string | null;
+  failPayments?: boolean;
+  silent?: boolean;
+  invoice?: unknown;
+  preimage?: string;
+};
 
 function setup(behavior: WalletBehavior) {
   const fake = new FakePool();
@@ -93,12 +101,12 @@ function setup(behavior: WalletBehavior) {
     } else if (request.method === 'make_invoice') {
       body = {
         result_type: 'make_invoice',
-        result: { type: 'incoming', invoice: INVOICE_1000_SATS, payment_hash: 'ab'.repeat(32), amount: request.params.amount },
+        result: { type: 'incoming', invoice: behavior.invoice ?? INVOICE_1000_SATS, payment_hash: 'ab'.repeat(32), amount: request.params.amount },
       };
     } else if (behavior.failPayments) {
       body = { result_type: 'pay_invoice', error: { code: 'INSUFFICIENT_BALANCE', message: 'not enough sats' } };
     } else {
-      body = { result_type: 'pay_invoice', result: { preimage: 'cd'.repeat(32), fees_paid: 2_000 } };
+      body = { result_type: 'pay_invoice', result: { preimage: behavior.preimage ?? 'cd'.repeat(32), fees_paid: 2_000 } };
     }
     fake.emit(
       finalizeEvent(
@@ -143,6 +151,268 @@ describe('NwcClient against an in-memory wallet service', () => {
     expect(invoice).toMatchObject({ invoice: INVOICE_1000_SATS, amountSats: 1000, paymentHash: 'ab'.repeat(32) });
   });
 
+  it.each([
+    ['wrong amount', INVOICE_1000_SATS],
+    ['missing amount', INVOICE_ANY_AMOUNT],
+  ] as const)('rejects a make_invoice response with a %s', async (_, invoice) => {
+    const { client } = setup({ encryption: 'nip44_v2', invoice });
+    await expect(client.makeInvoice({ amountSats: 1 })).rejects.toMatchObject({ code: 'BAD_RESPONSE' });
+  });
+
+  it('rejects an array in place of a wallet invoice even when the amount matches', async () => {
+    const { client } = setup({ encryption: 'nip44_v2', invoice: [INVOICE_1000_SATS] });
+    await expect(client.makeInvoice({ amountSats: 1000 })).rejects.toMatchObject({ code: 'BAD_RESPONSE' });
+  });
+
+  it('refuses an explicit zero payment amount before asking the wallet to pay', async () => {
+    const { client, fake } = setup({ encryption: 'nip44_v2' });
+    await expect(client.payInvoice(`lnbc0n1p${'q'.repeat(60)}`)).rejects.toBeInstanceOf(RailsValidationError);
+    expect(fake.published).toHaveLength(0);
+  });
+
+  it('never publishes a payment after the response subscription failed to start', async () => {
+    const fake = new FakePool();
+    fake.subscribeMany = () => { throw new Error('subscription failed'); };
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletPubkey}?relay=wss://relay.example&secret=${clientHex}`,
+      { pool: fake, encryption: 'nip44_v2' },
+    );
+    vi.useFakeTimers();
+    try {
+      await expect(client.payInvoice(INVOICE_1000_SATS)).rejects.toThrow('subscription failed');
+      await vi.runAllTimersAsync();
+      expect(fake.published).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('times out without paying when an injected pool never signals readiness', async () => {
+    const fake = new FakePool();
+    const close = vi.fn();
+    fake.subscribeMany = () => ({ close });
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletPubkey}?relay=wss://relay.example&secret=${clientHex}`,
+      { pool: fake, encryption: 'nip44_v2', timeoutMs: 2000 },
+    );
+    vi.useFakeTimers();
+    try {
+      const result = client.payInvoice(INVOICE_1000_SATS).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(2001);
+      expect(await result).toMatchObject({ code: 'TIMEOUT' });
+      expect(close).toHaveBeenCalledOnce();
+      expect(fake.published).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never publishes a payment on a relay that connects after the request timed out', async () => {
+    const sent: string[] = [];
+    class SlowRelay extends fakeWebSocket({ 'relay.example': 'hang' }) {
+      constructor(url: string) {
+        super(url);
+        setTimeout(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        }, 1700);
+      }
+      override send(data: string): void {
+        sent.push(JSON.parse(data)[0]);
+        super.send(data);
+      }
+    }
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletPubkey}?relay=wss://relay.example&secret=${clientHex}`,
+      { webSocketImplementation: SlowRelay, encryption: 'nip44_v2', timeoutMs: 1550 },
+    );
+    vi.useFakeTimers();
+    try {
+      const result = client.payInvoice(INVOICE_1000_SATS).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(await result).toMatchObject({ code: 'TIMEOUT' });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sent).toContain('REQ');
+      expect(sent).not.toContain('EVENT');
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('never publishes a payment if the only relay closes the response subscription', async () => {
+    const sent: string[] = [];
+    class ReadDisabled extends fakeWebSocket({ 'relay.example': 'accept' }) {
+      override send(data: string): void {
+        const [kind, id] = JSON.parse(data);
+        sent.push(kind);
+        if (kind === 'REQ') this.reply(['CLOSED', id, 'blocked: read disabled']);
+        else super.send(data);
+      }
+    }
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletPubkey}?relay=wss://relay.example&secret=${clientHex}`,
+      { webSocketImplementation: ReadDisabled, encryption: 'nip44_v2', timeoutMs: 500 },
+    );
+    try {
+      await expect(client.payInvoice(INVOICE_1000_SATS)).rejects.toMatchObject({ code: 'PUBLISH_FAILED' });
+      expect(sent).toContain('REQ');
+      expect(sent).not.toContain('EVENT');
+    } finally {
+      client.close();
+    }
+  });
+
+  it('does not reconnect a failed relay to send a payment after another relay became ready', async () => {
+    const payments: string[] = [];
+    let attempts = 0;
+    class PartialFailure extends fakeWebSocket({ 'ready.example': 'accept', 'failed.example': 'hang' }) {
+      constructor(url: string) {
+        super(url);
+        if (new URL(url).host !== 'failed.example') return;
+        if (++attempts === 1) setTimeout(() => this.onerror?.({}), 1);
+        else setTimeout(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        }, 250);
+      }
+      override send(data: string): void {
+        if (JSON.parse(data)[0] === 'EVENT') payments.push(new URL(this.url).host);
+        super.send(data);
+      }
+    }
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletPubkey}?relay=wss://ready.example&relay=wss://failed.example&secret=${clientHex}`,
+      { webSocketImplementation: PartialFailure, encryption: 'nip44_v2', timeoutMs: 100 },
+    );
+    vi.useFakeTimers();
+    try {
+      const result = client.payInvoice(INVOICE_1000_SATS).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(await result).toMatchObject({ code: 'TIMEOUT' });
+      expect(payments).toEqual(['ready.example']);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(payments).toEqual(['ready.example']);
+      expect(attempts).toBe(1);
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('excludes a disconnected relay even when automatic reconnect keeps its subscription alive', async () => {
+    const payments: string[] = [];
+    let attempts = 0;
+    class Reconnecting extends fakeWebSocket({ 'first.example': 'hang', 'second.example': 'hang' }) {
+      constructor(url: string) {
+        super(url);
+        const first = new URL(url).host === 'first.example';
+        const initial = first && ++attempts === 1;
+        setTimeout(() => {
+          this.readyState = 1;
+          this.onopen?.();
+          if (initial) setTimeout(() => {
+            this.readyState = 3;
+            this.onclose?.({ code: 1006 });
+          }, 10);
+        }, !first ? 50 : initial ? 1 : 250);
+      }
+      override send(data: string): void {
+        const [kind, arg] = JSON.parse(data);
+        if (kind === 'EVENT') {
+          payments.push(new URL(this.url).host);
+          this.reply(['OK', arg.id, true, '']);
+        } else super.send(data);
+      }
+    }
+    const pool = new AbstractSimplePool({
+      verifyEvent,
+      websocketImplementation: Reconnecting as unknown as typeof WebSocket,
+      enableReconnect: true,
+      maxWaitForConnection: 500,
+    });
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletPubkey}?relay=wss://first.example&relay=wss://second.example&secret=${clientHex}`,
+      { pool, encryption: 'nip44_v2', timeoutMs: 100 },
+    );
+    vi.useFakeTimers();
+    try {
+      const result = client.payInvoice(INVOICE_1000_SATS).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(await result).toMatchObject({ code: 'TIMEOUT' });
+      expect(payments).toEqual(['second.example']);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(payments).toEqual(['second.example']);
+      expect(attempts).toBe(1);
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a failed connection status lookup instead of publishing', async () => {
+    const { fake, client } = setup({ encryption: 'nip44_v2' });
+    const pool = Object.assign(fake, { listConnectionStatus() { throw new Error('no status'); } });
+    const checked = new NwcClient(client.connection, { pool, encryption: 'nip44_v2', timeoutMs: 100 });
+    await expect(checked.payInvoice(INVOICE_1000_SATS)).rejects.toMatchObject({ code: 'PUBLISH_FAILED' });
+    expect(fake.published).toHaveLength(0);
+  });
+
+  it('cancels a payment immediately on close and lets a new request reuse the client', async () => {
+    const { client, fake } = setup({ encryption: 'nip44_v2' });
+    const payment = client.payInvoice(INVOICE_1000_SATS);
+    client.close();
+    await expect(payment).rejects.toMatchObject({ code: 'CLOSED' });
+    expect(fake.published).toHaveLength(0);
+    await expect(client.getBalance()).resolves.toMatchObject({ balanceSats: 21_000 });
+    expect(fake.published).toHaveLength(1);
+  });
+
+  it('settles a payment on close even when the capability query stalls', async () => {
+    const { client, fake } = setup({ encryption: 'nip44_v2' });
+    fake.querySync = () => new Promise(() => undefined);
+    vi.useFakeTimers();
+    try {
+      const result = client.payInvoice(INVOICE_1000_SATS).catch((error: unknown) => error);
+      client.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await Promise.race([result, Promise.resolve('pending')])).toMatchObject({ code: 'CLOSED' });
+      expect(fake.published).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels a pending subscription on close even if the pool later reports readiness', async () => {
+    const fake = new FakePool();
+    let ready: (() => void) | undefined;
+    const close = vi.fn();
+    fake.subscribeMany = (_relays, _filter, params) => {
+      ready = params.oneose;
+      return { close };
+    };
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletPubkey}?relay=wss://relay.example&secret=${clientHex}`,
+      { pool: fake, encryption: 'nip44_v2', timeoutMs: 100 },
+    );
+    const payment = client.payInvoice(INVOICE_1000_SATS);
+    await Promise.resolve();
+    expect(ready).toBeTypeOf('function');
+    client.close();
+    ready?.();
+    await expect(payment).rejects.toMatchObject({ code: 'CLOSED' });
+    expect(close).toHaveBeenCalledOnce();
+    expect(fake.published).toHaveLength(0);
+  });
+
+  it('keeps wallet encryption material out of serialized clients', async () => {
+    const { client } = setup({ encryption: 'nip44_v2' });
+    await client.getBalance();
+    const { secret, walletPubkey } = client.connection;
+    const sessionKey = nip44.v2.utils.getConversationKey(secret, walletPubkey);
+    expect(JSON.stringify(client).includes(JSON.stringify(sessionKey))).toBe(false);
+  });
+
   it('pays an invoice and reports fees in sats', async () => {
     const { client, handled } = setup({ encryption: 'nip44_v2' });
     expect(await client.payInvoice(`lightning:${INVOICE_1000_SATS.toUpperCase()}`)).toEqual({
@@ -150,6 +420,28 @@ describe('NwcClient against an in-memory wallet service', () => {
       feesPaidSats: 2,
     });
     expect(handled[0]?.params).toEqual({ invoice: INVOICE_1000_SATS });
+  });
+
+  it('rejects a payment success response without a valid preimage', async () => {
+    const { client } = setup({ encryption: 'nip44_v2', preimage: '' });
+    await expect(client.payInvoice(INVOICE_1000_SATS)).rejects.toMatchObject({ code: 'BAD_RESPONSE' });
+  });
+
+  it('publishes once when multiple injected relays signal readiness synchronously', async () => {
+    const { fake, walletKey } = setup({ encryption: 'nip44_v2' });
+    const subscribe = fake.subscribeMany.bind(fake);
+    fake.subscribeMany = (relays, filter, params) => {
+      const subscription = subscribe(relays, filter, params);
+      params.oneose?.();
+      return subscription;
+    };
+    const client = new NwcClient(
+      `nostr+walletconnect://${walletKey}?relay=wss://first.example&relay=wss://second.example&secret=${clientHex}`,
+      { pool: fake, encryption: 'nip44_v2', timeoutMs: 500 },
+    );
+    await client.payInvoice(INVOICE_1000_SATS);
+    expect(fake.published.map((publication) => publication.relays)).toEqual([['wss://first.example', 'wss://second.example']]);
+    expect(fake.subs.every((sub) => sub.closed)).toBe(true);
   });
 
   it('surfaces wallet error codes', async () => {

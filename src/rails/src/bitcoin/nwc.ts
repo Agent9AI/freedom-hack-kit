@@ -2,7 +2,7 @@ import { finalizeEvent, getPublicKey, type Event } from 'nostr-tools/pure';
 import * as nip04 from 'nostr-tools/nip04';
 import * as nip44 from 'nostr-tools/nip44';
 import { NWCWalletInfo, NWCWalletRequest, NWCWalletResponse } from 'nostr-tools/kinds';
-import { hexToBytes } from 'nostr-tools/utils';
+import { hexToBytes, normalizeURL } from 'nostr-tools/utils';
 import { RelayPool, type PoolLike, type Unsubscribe } from '../nostr/relays.js';
 import {
   RailsValidationError,
@@ -28,7 +28,6 @@ export type NwcEncryption = 'nip44_v2' | 'nip04';
 
 const ENCRYPTIONS: readonly NwcEncryption[] = ['nip44_v2', 'nip04'];
 const SCHEMES = ['nostr+walletconnect:', 'nostrwalletconnect:'];
-const EOSE_FALLBACK_MS = 1500;
 const MAX_RESPONSE_CHARS = 200_000;
 
 /*
@@ -53,7 +52,7 @@ export interface NwcConnection {
 }
 
 export class NwcError extends Error {
-  /** NIP-47 codes (INSUFFICIENT_BALANCE, QUOTA_EXCEEDED, ...) or TIMEOUT, PUBLISH_FAILED, NO_INFO, BAD_RESPONSE. */
+  /** NIP-47 codes (INSUFFICIENT_BALANCE, QUOTA_EXCEEDED, ...) or TIMEOUT, CLOSED, PUBLISH_FAILED, NO_INFO, BAD_RESPONSE. */
   readonly code: string;
 
   constructor(code: string, message: string) {
@@ -148,10 +147,12 @@ export interface NwcBalance {
 export class NwcClient {
   readonly connection: NwcConnection;
   private readonly relayPool: RelayPool;
+  private readonly connectionStatus: PoolLike['listConnectionStatus'];
+  private lifetime = new AbortController();
   private readonly timeoutMs: number;
   private readonly warn: (message: string) => void;
   private encryption: NwcEncryption | undefined;
-  private conversationKey: Uint8Array | undefined;
+  #conversationKey: Uint8Array | undefined;
 
   constructor(connection: string | NwcConnection, options: NwcClientOptions = {}) {
     this.connection = typeof connection === 'string' ? parseNwcUri(connection) : connection;
@@ -163,6 +164,7 @@ export class NwcClient {
       throw new RailsValidationError('encryption', "must be 'nip44_v2' or 'nip04'");
     }
     this.timeoutMs = assertTimeoutMs('timeoutMs', options.timeoutMs ?? 30_000);
+    this.connectionStatus = options.pool?.listConnectionStatus?.bind(options.pool);
     this.warn = options.onWarning ?? ((message) => console.warn(`[rails/nwc] ${message}`));
     this.relayPool = new RelayPool({
       relays: this.connection.relays,
@@ -175,10 +177,15 @@ export class NwcClient {
   /** Reads the wallet's kind 13194 capabilities event. */
   async getInfo(): Promise<NwcInfo> {
     const { walletPubkey } = this.connection;
-    const events = await this.relayPool.query(
-      { kinds: [NWCWalletInfo], authors: [walletPubkey], limit: 1 },
-      { maxWaitMs: Math.min(this.timeoutMs, 10_000) },
-    );
+    const { signal } = this.lifetime;
+    const events = await new Promise<Event[]>((resolve, reject) => {
+      const onClose = () => reject(signal.reason);
+      signal.addEventListener('abort', onClose, { once: true });
+      this.relayPool.query(
+        { kinds: [NWCWalletInfo], authors: [walletPubkey], limit: 1 },
+        { maxWaitMs: Math.min(this.timeoutMs, 10_000) },
+      ).then(resolve, reject).finally(() => signal.removeEventListener('abort', onClose));
+    });
     const info = newestEvent(events.filter((e) => e.pubkey === walletPubkey));
     if (!info) {
       throw new NwcError('NO_INFO', 'Wallet has not published its capabilities (kind 13194) on the connection relays');
@@ -208,10 +215,15 @@ export class NwcClient {
     if (input.expirySeconds !== undefined) params.expiry = assertPositiveInteger('expirySeconds', input.expirySeconds, 604_800);
     const result = await this.request('make_invoice', params);
     let invoice: string;
+    let invoiceMsats: number | null;
     try {
-      invoice = normalizeBolt11(String(result.invoice ?? ''));
+      invoice = normalizeBolt11(typeof result.invoice === 'string' ? result.invoice : '');
+      invoiceMsats = bolt11AmountMsats(invoice);
     } catch {
       throw new NwcError('BAD_RESPONSE', 'Wallet did not return a Lightning invoice');
+    }
+    if (invoiceMsats !== params.amount) {
+      throw new NwcError('BAD_RESPONSE', 'Wallet invoice does not match the requested amount');
     }
     return {
       invoice,
@@ -236,8 +248,8 @@ export class NwcClient {
       throw new RailsValidationError('amountSats', 'this invoice has no amount, so amountSats is required');
     }
     const result = await this.request('pay_invoice', params);
-    if (typeof result.preimage !== 'string') {
-      throw new NwcError('BAD_RESPONSE', 'Wallet did not return a payment preimage');
+    if (typeof result.preimage !== 'string' || !isHex64(result.preimage.toLowerCase())) {
+      throw new NwcError('BAD_RESPONSE', 'Missing or malformed payment preimage. Check the wallet before retrying');
     }
     const fees = result.fees_paid;
     return {
@@ -246,7 +258,10 @@ export class NwcClient {
     };
   }
 
+  /** Stop outstanding requests. A payment already sent may still settle at the wallet. */
   close(): void {
+    this.lifetime.abort(new NwcError('CLOSED', 'Wallet client closed. Check the wallet before retrying a payment'));
+    this.lifetime = new AbortController();
     this.relayPool.close();
   }
 
@@ -267,8 +282,8 @@ export class NwcClient {
   }
 
   private getConversationKey(): Uint8Array {
-    this.conversationKey ??= nip44.v2.utils.getConversationKey(this.connection.secret, this.connection.walletPubkey);
-    return this.conversationKey;
+    this.#conversationKey ??= nip44.v2.utils.getConversationKey(this.connection.secret, this.connection.walletPubkey);
+    return this.#conversationKey;
   }
 
   private encrypt(plaintext: string, scheme: NwcEncryption): string {
@@ -302,7 +317,9 @@ export class NwcClient {
   }
 
   private async request(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { signal } = this.lifetime;
     const scheme = await this.negotiateEncryption();
+    signal.throwIfAborted();
     const { walletPubkey, secret } = this.connection;
     const request = finalizeEvent(
       {
@@ -317,20 +334,40 @@ export class NwcClient {
     return new Promise((resolve, reject) => {
       let settled = false;
       let published = false;
-      let subscription: Unsubscribe | undefined;
+      const subscriptions: Unsubscribe[] = [];
+      const pending = new Set(this.relayPool.relays);
+      const ready = new Set<string>();
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (outcome: () => void): void => {
         if (settled) return;
         settled = true;
+        signal.removeEventListener('abort', onClose);
         clearTimeout(timer);
-        clearTimeout(eoseFallback);
-        subscription?.close();
+        for (const subscription of subscriptions) subscription.close();
         outcome();
       };
-      // Responses are ephemeral and never stored, so subscribe first and publish once the REQ is live.
+      const onClose = () => finish(() => reject(signal.reason));
+      signal.addEventListener('abort', onClose, { once: true });
+      // A pooled EOSE includes failed relays. Publishing to one of them would
+      // reconnect it and could send the payment after our timeout.
       const publish = (): void => {
-        if (published || settled) return;
+        if (pending.size || published || settled) return;
+        // Auto-reconnecting pools can keep a subscription alive while its socket
+        // is down. Don't let publish queue a payment for a future connection.
+        let connected: string[];
+        try {
+          const status = this.connectionStatus?.();
+          connected = [...ready].filter((url) => !status || status.get(normalizeURL(url)));
+        } catch {
+          return finish(() => reject(new NwcError('PUBLISH_FAILED', 'Could not check wallet relay connections')));
+        }
+        if (settled) return;
+        if (!connected.length) {
+          finish(() => reject(new NwcError('PUBLISH_FAILED', 'No relay subscribed to wallet responses')));
+          return;
+        }
         published = true;
-        this.relayPool.publish(request).then(
+        this.relayPool.publish(request, connected).then(
           (result) => {
             if (result.okCount > 0) return;
             const reasons = result.acks.map((ack) => ack.message).join('; ');
@@ -339,29 +376,42 @@ export class NwcClient {
           (error: unknown) => finish(() => reject(error)),
         );
       };
-      const timer = setTimeout(
+      const onEvent = (event: Event): void => {
+        if (settled || event.pubkey !== walletPubkey) return;
+        try {
+          const result = this.parseResponse(method, scheme, event);
+          finish(() => resolve(result));
+        } catch (error) {
+          finish(() => reject(error));
+        }
+      };
+      const filter = { kinds: [NWCWalletResponse], authors: [walletPubkey], '#e': [request.id] };
+      try {
+        for (const relay of this.relayPool.relays) {
+          const subscription = this.relayPool.subscribe(filter, {
+            onEvent,
+            // nostr-tools fires EOSE immediately before onClose on failure.
+            onEose: () => {
+              if (!pending.delete(relay)) return;
+              ready.add(relay);
+              queueMicrotask(publish);
+            },
+            onClose: () => {
+              pending.delete(relay);
+              ready.delete(relay);
+              queueMicrotask(publish);
+            },
+          }, [relay]);
+          if (settled) return subscription.close();
+          subscriptions.push(subscription);
+        }
+      } catch (error) {
+        return finish(() => reject(error));
+      }
+      timer = setTimeout(
         () => finish(() => reject(new NwcError('TIMEOUT', `Wallet did not answer ${method} within ${this.timeoutMs} ms`))),
         this.timeoutMs,
       );
-      const eoseFallback = setTimeout(publish, EOSE_FALLBACK_MS);
-      subscription = this.relayPool.subscribe(
-        { kinds: [NWCWalletResponse], authors: [walletPubkey], '#e': [request.id] },
-        {
-          onEvent: (event) => {
-            if (event.pubkey !== walletPubkey) return;
-            let result: Record<string, unknown>;
-            try {
-              result = this.parseResponse(method, scheme, event);
-            } catch (error) {
-              finish(() => reject(error));
-              return;
-            }
-            finish(() => resolve(result));
-          },
-          onEose: publish,
-        },
-      );
-      if (settled) subscription.close();
     });
   }
 }

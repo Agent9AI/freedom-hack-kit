@@ -33,6 +33,8 @@ export function bolt11AmountMsats(invoice: string): number | null {
     return null;
   }
   const units = BigInt(digits);
+  // An amountless invoice omits the digits entirely. An encoded amount must be positive.
+  if (units === 0n) throw new RailsValidationError('invoice', 'has a zero amount');
   let msats: bigint;
   if (!multiplier) {
     msats = units * 100_000_000_000n;
